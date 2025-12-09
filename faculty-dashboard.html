@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="ai-leave-styles.css">
+
     <!-- QR Code Library with Fallback -->
     <script src="js/qrcode.js"></script>
     <script src="js/xlsx.full.min.js"></script>
@@ -16,7 +16,7 @@
     <script src="js/jquery.min.js"></script>
     <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="ai-leave-frontend.js"></script>
+
     <script>
         // Check if QR code library loaded
         function checkLibraries() {
@@ -166,7 +166,7 @@
                                 <i class="fas fa-sync-alt"></i>
                                 <span>Regenerate QR</span>
                             </button>
-                            <button id="endSessionBtn" class="btn btn-danger" style="display: none;">
+                            <button id="endSessionBtn" class="btn btn-danger" style="display: none;" onclick="endSession()">
                                 <i class="fas fa-stop"></i>
                                 <span>End Session</span>
                             </button>
@@ -628,6 +628,9 @@
                                 <button class="btn btn-sm btn-outline" onclick="refreshAnalytics()">
                                     <i class="fas fa-sync-alt"></i> Refresh
                                 </button>
+                                <button class="btn btn-sm btn-danger" onclick="clearAnalyticsData()">
+                                    <i class="fas fa-trash-alt"></i> Clear Data
+                                </button>
                             </div>
                         </div>
                         <div class="activity-feed" id="analyticsActivityFeed">
@@ -693,38 +696,7 @@
                         </div>
                     </div>
 
-                    <!-- AI Analytics Dashboard -->
-                    <div class="ai-analytics-section glass-card" style="margin-top: 2rem;">
-                        <div class="ai-analytics-header">
-                            <h3><i class="fas fa-chart-line"></i> AI Analytics Dashboard</h3>
-                            <p>Real-time insights and patterns from AI analysis</p>
-                        </div>
-                        <div class="ai-metrics-grid">
-                            <div class="ai-metric-card">
-                                <div class="metric-icon"><i class="fas fa-shield-alt"></i></div>
-                                <div class="metric-value" id="avgCredibilityScore">--</div>
-                                <div class="metric-label">Avg Credibility</div>
-                            </div>
-                            <div class="ai-metric-card">
-                                <div class="metric-icon"><i class="fas fa-flag"></i></div>
-                                <div class="metric-value" id="flaggedRequests">--</div>
-                                <div class="metric-label">Flagged Requests</div>
-                            </div>
-                            <div class="ai-metric-card">
-                                <div class="metric-icon"><i class="fas fa-brain"></i></div>
-                                <div class="metric-value" id="aiRecommendations">--</div>
-                                <div class="metric-label">AI Recommendations</div>
-                            </div>
-                        </div>
-                        <div class="ai-controls">
-                            <button class="btn btn-primary" onclick="refreshAIAnalytics()">
-                                <i class="fas fa-sync-alt"></i> Refresh Analytics
-                            </button>
-                            <button class="btn btn-secondary" onclick="exportAIReport()">
-                                <i class="fas fa-download"></i> Export AI Report
-                            </button>
-                        </div>
-                    </div>
+
                 </div>
             </div>
         </div>
@@ -3204,7 +3176,7 @@
         // Load students from database
         async function loadStudentsFromDatabase() {
             try {
-                const response = await fetch(`${API_BASE}/api/students`, {
+                const response = await fetch(`${API_BASE}/api/faculty/enrolled-students`, {
                     headers: {
                         'Authorization': `Bearer ${jwtToken}`
                     }
@@ -3219,12 +3191,15 @@
                             roll: s.student_id,
                             name: s.name,
                             email: s.email || '',
+                            phone: s.phone || '',
+                            subjects: s.subjects || [],
                             addedAt: new Date(s.created_at),
                             attendanceHistory: []
                         }));
                         saveStudents();
                         updateStats();
                         renderStudentList();
+                        console.log(`✅ Loaded ${students.length} enrolled students from database`);
                     }
                 }
             } catch (error) {
@@ -4430,107 +4405,7 @@
             });
         }
 
-        // Production AI Analytics Functions
-        async function refreshAIAnalytics() {
-            try {
-                const response = await fetch(`${API_BASE}/api/faculty/ai-analytics`, {
-                    headers: {
-                        'Authorization': `Bearer ${jwtToken}`
-                    }
-                });
 
-                if (response.ok) {
-                    const data = await response.json();
-                    updateAIMetrics(data.metrics);
-                    showNotification('AI analytics refreshed', 'success');
-                } else {
-                    throw new Error('Failed to fetch AI analytics');
-                }
-            } catch (error) {
-                console.error('AI analytics error:', error);
-                // Fallback to calculated metrics from current data
-                calculateLocalAIMetrics();
-                showNotification('AI analytics updated (local calculation)', 'info');
-            }
-        }
-
-        function calculateLocalAIMetrics() {
-            // Calculate metrics from loaded leave requests
-            const requests = document.querySelectorAll('.leave-request-item');
-            let totalScore = 0;
-            let flaggedCount = 0;
-            let recommendationCount = 0;
-            let validRequests = 0;
-
-            requests.forEach(request => {
-                const aiDisplay = request.querySelector('.ai-analysis-display');
-                if (aiDisplay) {
-                    validRequests++;
-                    const scoreElement = aiDisplay.querySelector('.score-value');
-                    if (scoreElement) {
-                        const score = parseInt(scoreElement.textContent);
-                        totalScore += score;
-                    }
-                    const flags = aiDisplay.querySelectorAll('.flag-item');
-                    if (flags.length > 0) flaggedCount++;
-                    const recommendation = aiDisplay.querySelector('.ai-recommendation');
-                    if (recommendation) recommendationCount++;
-                }
-            });
-
-            const avgScore = validRequests > 0 ? Math.round(totalScore / validRequests) : 0;
-            
-            updateAIMetrics({
-                avgCredibilityScore: avgScore,
-                flaggedRequests: flaggedCount,
-                aiRecommendations: recommendationCount
-            });
-        }
-
-        function updateAIMetrics(metrics) {
-            const avgScoreEl = document.getElementById('avgCredibilityScore');
-            const flaggedEl = document.getElementById('flaggedRequests');
-            const recommendationsEl = document.getElementById('aiRecommendations');
-
-            if (avgScoreEl) avgScoreEl.textContent = metrics.avgCredibilityScore || '--';
-            if (flaggedEl) flaggedEl.textContent = metrics.flaggedRequests || '--';
-            if (recommendationsEl) recommendationsEl.textContent = metrics.aiRecommendations || '--';
-        }
-
-        async function exportAIReport() {
-            try {
-                const response = await fetch(`${API_BASE}/api/faculty/export-ai-report`, {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Bearer ${jwtToken}`,
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        includeAnalytics: true,
-                        dateRange: 'last30days'
-                    })
-                });
-
-                if (response.ok) {
-                    const blob = await response.blob();
-                    const url = window.URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `ai_analytics_report_${new Date().toISOString().split('T')[0]}.xlsx`;
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
-                    window.URL.revokeObjectURL(url);
-                    showNotification('AI report exported successfully', 'success');
-                } else {
-                    throw new Error('Export failed');
-                }
-            } catch (error) {
-                console.error('Export error:', error);
-                // Fallback: generate local report
-                generateLocalAIReport();
-            }
-        }
 
         // WhatsApp Notification Functions
         async function sendAbsentNotifications(sessionId) {
@@ -5229,6 +5104,57 @@
             if (currentSection === 'analytics') {
                 initializeAnalytics();
                 showNotification('Analytics refreshed', 'success', 2000);
+            }
+        }
+
+        // Clear analytics data function
+        async function clearAnalyticsData() {
+            if (!confirm('Are you sure you want to clear all analytics data? This will delete all attendance records and sessions. This action cannot be undone.')) {
+                return;
+            }
+
+            try {
+                showNotification('Clearing analytics data...', 'info');
+
+                const response = await fetch(`${API_BASE}/api/clear-all-analytics`, {
+                    method: 'DELETE'
+                });
+
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    throw new Error(errorData.error || 'Failed to clear analytics data');
+                }
+
+                const data = await response.json();
+                
+                // Clear local data
+                attendanceData = [];
+                saveAttendance();
+                
+                // End current session if active
+                if (currentSession?.active) {
+                    currentSession.active = false;
+                    localStorage.removeItem('currentSession');
+                    currentSession = null;
+                }
+                
+                // Update UI
+                updateStats();
+                updateSessionStatus();
+                updateActionButtons();
+                resetQRDisplay();
+                initializeFeed();
+                
+                // Refresh analytics if on analytics page
+                if (currentSection === 'analytics') {
+                    initializeAnalytics();
+                }
+                
+                showNotification(`Analytics data cleared successfully. Deleted ${data.deleted.attendance} attendance records and ${data.deleted.sessions} sessions.`, 'success', 7000);
+                
+            } catch (error) {
+                console.error('Clear analytics error:', error);
+                showNotification('Failed to clear analytics data: ' + error.message, 'error');
             }
         }
 

@@ -2026,13 +2026,15 @@ if (serverUrl) {
 
                     // Keep session active and redirect to dashboard
                     setTimeout(() => {
-                        // Ensure session data is preserved
+                        // Ensure session data is preserved and trigger refresh
                         if (localStorage.getItem('authToken') && localStorage.getItem('userData')) {
-                            window.location.href = `${window.API_BASE_URL}/student-dashboard.html`;
+                            // Add timestamp to force refresh
+                            localStorage.setItem('lastAttendanceUpdate', Date.now().toString());
+                            window.location.href = 'student-dashboard.html';
                         } else {
                             window.location.href = 'login.html';
                         }
-                    }, 4000);
+                    }, 3000);
                 } else {
                     // Error from server - use enhanced error handling
                     handleApiError(null, data);

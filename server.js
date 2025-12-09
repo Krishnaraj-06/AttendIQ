@@ -17,7 +17,6 @@ const XLSX = require('xlsx');
 const { Parser } = require('@json2csv/plainjs');
 const axios = require('axios');
 const twilio = require('twilio');
-const AILeaveAnalyzer = require('./ai-leave-analyzer');
 
 // Configure multer for file uploads
 const storage = multer.diskStorage({
@@ -58,8 +57,6 @@ const imageUpload = multer({
 const app = express();
 const server = http.createServer(app);
 
-// Initialize AI analyzer
-const aiAnalyzer = new AILeaveAnalyzer();
 // Configure environment
 const isProduction = process.env.NODE_ENV === 'production';
 const isReplit = !!process.env.REPLIT_DB_URL;
@@ -227,6 +224,8 @@ const db = new sqlite3.Database('attendiq.db', (err) => {
     console.log('Connected to SQLite database');
     createTables();
     migrateExistingDatabase(); // Handle existing deployments
+    
+    // AI initialization removed
   }
 });
 
@@ -282,6 +281,7 @@ function createTables() {
       name TEXT NOT NULL,
       email TEXT UNIQUE NOT NULL,
       password_hash TEXT NOT NULL,
+      phone TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `;
@@ -364,8 +364,6 @@ function createTables() {
       reason_category TEXT NOT NULL,
       reason_text TEXT NOT NULL,
       status TEXT CHECK(status IN ('pending', 'approved', 'rejected')) DEFAULT 'pending',
-      ai_score INTEGER DEFAULT NULL,
-      ai_recommendation TEXT DEFAULT NULL,
       faculty_comments TEXT DEFAULT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -1368,10 +1366,7 @@ app.post('/api/student/mark-attendance', authenticateToken, (req, res) => {
 
           console.log(`✅ Attendance marked: ${student.name} (${student.email}) - ${status} in ${session.subject}`);
           
-          // Also check for other students who might have missed this session
-          setTimeout(() => {
-            checkConsecutiveAbsences(1);
-          }, 5000);
+          // Session attendance recorded successfully
         }
       );
     });
@@ -1422,7 +1417,7 @@ app.post('/api/faculty/end-session/:sessionId', authenticateToken, requireFacult
       console.log('🔍 Checking absent students for ended session...');
       setTimeout(() => {
         checkAbsentStudents(sessionId);
-      }, 2000); // Wait 2 seconds for any last-minute attendance
+      }, 1000); // Small delay to ensure all data is committed
       
       res.json({ success: true, message: 'Session ended successfully' });
     });
@@ -1736,6 +1731,45 @@ app.get('/api/students', authenticateToken, requireFaculty, (req, res) => {
       success: true,
       students: students || [],
       count: students ? students.length : 0
+    });
+  });
+});
+
+// Get students enrolled in faculty's subjects
+app.get('/api/faculty/enrolled-students', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  
+  const query = `
+    SELECT DISTINCT 
+      s.student_id,
+      s.name,
+      s.email,
+      s.phone,
+      s.created_at,
+      GROUP_CONCAT(ss.subject) as subjects
+    FROM students s
+    JOIN student_subjects ss ON s.student_id = ss.student_id
+    WHERE ss.faculty_id = ?
+    GROUP BY s.student_id, s.name, s.email, s.phone, s.created_at
+    ORDER BY s.name ASC
+  `;
+  
+  db.all(query, [facultyId], (err, students) => {
+    if (err) {
+      console.error('Database error:', err);
+      return res.status(500).json({ error: 'Database error' });
+    }
+
+    // Parse subjects for each student
+    const studentsWithSubjects = students.map(student => ({
+      ...student,
+      subjects: student.subjects ? student.subjects.split(',') : []
+    }));
+
+    res.json({
+      success: true,
+      students: studentsWithSubjects || [],
+      count: studentsWithSubjects ? studentsWithSubjects.length : 0
     });
   });
 });
@@ -2381,23 +2415,48 @@ const twilioClient = twilio(
 
 async function sendWhatsAppNotification(phoneNumber, message) {
   try {
+    console.log(`📱 Attempting to send WhatsApp to: +91${phoneNumber}`);
+    console.log(`📝 Message: ${message}`);
+    console.log(`🔑 Using Twilio SID: ${process.env.TWILIO_SID}`);
+    
     const result = await twilioClient.messages.create({
       body: message,
       from: 'whatsapp:+14155238886', // Twilio sandbox number
       to: `whatsapp:+91${phoneNumber}`
     });
     
-    console.log(`📱 WhatsApp sent to ${phoneNumber}: ${message}`);
+    console.log(`✅ WhatsApp sent successfully to ${phoneNumber}`);
     console.log(`✅ Message SID: ${result.sid}`);
-    return true;
+    return { success: true, sid: result.sid };
   } catch (error) {
     console.error('❌ Twilio WhatsApp failed:', error.message);
+    console.error('❌ Error Code:', error.code);
     
-    // Fallback to WhatsApp web link
+    // Handle specific Twilio errors
+    let errorReason = 'Unknown error';
+    if (error.code === 63038) {
+      errorReason = 'Daily message limit exceeded (50 messages/day for trial account)';
+      console.log('💡 Solution: Upgrade to paid Twilio account or wait until tomorrow');
+    } else if (error.code === 63016) {
+      errorReason = 'WhatsApp sandbox not configured for this number';
+      console.log('💡 Solution: Send "join <sandbox-keyword>" to +1 415 523 8886 from WhatsApp');
+    } else if (error.code === 21211) {
+      errorReason = 'Invalid phone number format';
+    } else if (error.code === 20003) {
+      errorReason = 'Authentication failed - check Twilio credentials';
+    }
+    
+    // Generate fallback WhatsApp web link
     const encodedMessage = encodeURIComponent(message);
     const whatsappUrl = `https://wa.me/91${phoneNumber}?text=${encodedMessage}`;
     console.log(`🔗 Fallback WhatsApp Link: ${whatsappUrl}`);
-    return false;
+    
+    return { 
+      success: false, 
+      error: errorReason, 
+      code: error.code,
+      fallbackUrl: whatsappUrl 
+    };
   }
 }
 
@@ -2407,7 +2466,12 @@ function checkAbsentStudents(sessionId) {
   
   // Get session details
   db.get('SELECT * FROM sessions WHERE session_id = ?', [sessionId], (err, session) => {
-    if (err || !session) {
+    if (err) {
+      console.error('Database error getting session:', err);
+      return;
+    }
+    
+    if (!session) {
       console.error('Session not found:', sessionId);
       return;
     }
@@ -2415,35 +2479,70 @@ function checkAbsentStudents(sessionId) {
     console.log(`📚 Session found: ${session.subject} by faculty ${session.faculty_id}`);
     
     // Find all students enrolled in this subject who didn't attend
-    db.all(`
+    const absentQuery = `
       SELECT s.name, s.phone, s.student_id, s.email
       FROM students s
       JOIN student_subjects ss ON s.student_id = ss.student_id
       LEFT JOIN attendance a ON s.student_id = a.student_id AND a.session_id = ?
       WHERE ss.subject = ? AND ss.faculty_id = ?
       AND a.student_id IS NULL
-    `, [sessionId, session.subject, session.faculty_id], async (err, absentStudents) => {
+    `;
+    
+    console.log(`🔍 Running query to find absent students...`);
+    
+    db.all(absentQuery, [sessionId, session.subject, session.faculty_id], async (err, absentStudents) => {
       if (err) {
         console.error('Error finding absent students:', err);
         return;
       }
       
-      console.log(`📊 Found ${absentStudents.length} absent students:`);
-      absentStudents.forEach(s => console.log(`- ${s.name} (${s.email}) - Phone: ${s.phone || 'No phone'}`));
+      console.log(`📊 Found ${absentStudents.length} absent students for ${session.subject}:`);
+      
+      if (absentStudents.length === 0) {
+        console.log('✅ No absent students found - everyone attended!');
+        return;
+      }
+      
+      absentStudents.forEach(s => {
+        console.log(`- ${s.name} (${s.student_id}) - Email: ${s.email} - Phone: ${s.phone || 'NO PHONE'}`);
+      });
       
       // Send notifications to all absent students
+      let successCount = 0;
+      let failCount = 0;
+      
       for (const student of absentStudents) {
         if (student.phone) {
-          const message = `⚠️ Hi ${student.name}, you missed the ${session.subject} session. Please attend the next class!`;
+          const message = `⚠️ Hi ${student.name}, you missed the ${session.subject} session today. Please attend the next class! - AttendIQ`;
           try {
+            console.log(`📨 Sending WhatsApp to ${student.name} (${student.phone})...`);
             const result = await sendWhatsAppNotification(student.phone, message);
-            console.log(`📨 WhatsApp sent to ${student.name} (${student.phone}): ${result ? 'Success' : 'Failed'}`);
+            if (result.success) {
+              successCount++;
+              console.log(`✅ WhatsApp sent successfully to ${student.name} (SID: ${result.sid})`);
+            } else {
+              failCount++;
+              console.log(`❌ WhatsApp failed for ${student.name}: ${result.error}`);
+              if (result.code === 63038) {
+                console.log(`🚨 DAILY LIMIT EXCEEDED - No more messages can be sent today`);
+                console.log(`💡 Fallback: ${result.fallbackUrl}`);
+                break; // Stop trying to send more messages
+              }
+            }
           } catch (error) {
-            console.error(`❌ WhatsApp failed for ${student.name}:`, error.message);
+            failCount++;
+            console.error(`❌ WhatsApp error for ${student.name}:`, error.message);
           }
         } else {
-          console.log(`⚠️ No phone number for ${student.name}`);
+          console.log(`⚠️ No phone number for ${student.name} - skipping WhatsApp`);
         }
+      }
+      
+      console.log(`📊 WhatsApp Summary: ${successCount} sent, ${failCount} failed`);
+      
+      if (failCount > 0) {
+        console.log(`💡 If daily limit exceeded, upgrade Twilio account or wait until tomorrow`);
+        console.log(`💡 Alternative: Use WhatsApp web links for manual sending`);
       }
     });
   });
@@ -2482,15 +2581,27 @@ function createDefaultUsers() {
     ['STU008', 'Eva Singh', 'eva@test.com']
   ];
 
+  const studentPhones = {
+    'alice@test.com': '9876543210',
+    'smith@test.com': '9876543211', 
+    'krishnaraj@test.com': '9699588803',
+    'pratik@test.com': '9876543213',
+    'bob@test.com': '9876543214',
+    'carol@test.com': '9876543215',
+    'david@test.com': '9876543216',
+    'eva@test.com': '9876543217'
+  };
+
   testStudents.forEach(([studentId, name, email]) => {
+    const phone = studentPhones[email] || null;
     db.run(
-      'INSERT OR IGNORE INTO students (student_id, name, email, password_hash) VALUES (?, ?, ?, ?)',
-      [studentId, name, email, studentPassword],
+      'INSERT OR IGNORE INTO students (student_id, name, email, password_hash, phone) VALUES (?, ?, ?, ?, ?)',
+      [studentId, name, email, studentPassword, phone],
       function(err) {
         if (err) {
           console.log(`Student creation error for ${email}:`, err.message);
         } else if (this.changes > 0) {
-          console.log(`✅ Default student created: ${email} / student123`);
+          console.log(`✅ Default student created: ${email} / student123 - Phone: ${phone}`);
         }
       }
     );
@@ -2531,38 +2642,94 @@ function createDefaultUsers() {
 
 
 // Test WhatsApp notification endpoint
-app.post('/api/test-whatsapp', (req, res) => {
+app.post('/api/test-whatsapp', async (req, res) => {
   const { phone, message } = req.body;
   
   if (!phone || !message) {
     return res.status(400).json({ error: 'Phone and message required' });
   }
   
-  sendWhatsAppNotification(phone, message);
-  res.json({ success: true, message: 'WhatsApp notification sent' });
+  console.log(`📨 Testing WhatsApp to ${phone}: ${message}`);
+  
+  try {
+    const result = await sendWhatsAppNotification(phone, message);
+    res.json({ 
+      success: true, 
+      message: 'WhatsApp notification sent',
+      phone: phone,
+      twilioResult: result
+    });
+  } catch (error) {
+    res.status(500).json({ 
+      success: false, 
+      error: 'WhatsApp send failed',
+      details: error.message
+    });
+  }
 });
 
 // Manual absence check (no auth required for testing)
 app.get('/api/manual-check-absences', (req, res) => {
   console.log('🔍 Manual absence check triggered...');
+  
   // Get latest session and check absences
-  db.get('SELECT session_id FROM sessions ORDER BY created_at DESC LIMIT 1', [], (err, session) => {
-    if (session) {
-      checkAbsentStudents(session.session_id);
+  db.get('SELECT session_id, subject, faculty_id FROM sessions ORDER BY created_at DESC LIMIT 1', [], (err, session) => {
+    if (err) {
+      console.error('Error getting latest session:', err);
+      return res.status(500).json({ error: 'Database error', details: err.message });
     }
+    
+    if (!session) {
+      return res.json({ success: false, message: 'No sessions found in database' });
+    }
+    
+    console.log(`📚 Found session: ${session.subject} (${session.session_id})`);
+    checkAbsentStudents(session.session_id);
+    
+    res.json({ 
+      success: true, 
+      message: 'Absence check triggered manually',
+      sessionId: session.session_id,
+      subject: session.subject
+    });
   });
-  res.json({ success: true, message: 'Absence check triggered manually' });
 });
 
 // Force test notification to Krishnaraj
 app.get('/api/test-krishnaraj', async (req, res) => {
   console.log('📨 Sending test notification to Krishnaraj...');
-  const message = '⚠️ Hi Krishnaraj, this is a test notification from AttendIQ! You missed Computer Science class.';
-  const result = await sendWhatsAppNotification('9699588803', message);
-  res.json({ 
-    success: true, 
-    message: 'Test notification sent to Krishnaraj',
-    twilioResult: result
+  
+  // First check if Krishnaraj exists in database
+  db.get('SELECT * FROM students WHERE email = "krishnaraj@test.com"', [], async (err, student) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    
+    if (!student) {
+      return res.status(404).json({ error: 'Krishnaraj not found in database' });
+    }
+    
+    console.log(`👤 Found Krishnaraj: ${student.name} - Phone: ${student.phone}`);
+    
+    const message = `⚠️ Hi ${student.name}, this is a test notification from AttendIQ! You missed Computer Science class.`;
+    const result = await sendWhatsAppNotification(student.phone || '9699588803', message);
+    
+    res.json({ 
+      success: result.success, 
+      message: result.success ? 'Test notification sent to Krishnaraj' : 'Test notification failed',
+      student: {
+        name: student.name,
+        phone: student.phone,
+        email: student.email
+      },
+      twilioResult: result,
+      fallbackUrl: result.success ? null : result.fallbackUrl,
+      solution: result.success ? null : (
+        result.code === 63038 ? 
+        'Daily limit exceeded. Upgrade Twilio account or wait until tomorrow.' :
+        'Check Twilio configuration or use fallback URL.'
+      )
+    });
   });
 });
 
@@ -2588,18 +2755,136 @@ app.post('/api/test-whatsapp-student', async (req, res) => {
     const result = await sendWhatsAppNotification(student.phone, message);
     
     res.json({
-      success: true,
-      message: `Test notification sent to ${student.name}`,
+      success: result.success,
+      message: result.success ? `Test notification sent to ${student.name}` : `Test notification failed for ${student.name}`,
       phone: student.phone,
-      twilioResult: result
+      twilioResult: result,
+      fallbackUrl: result.success ? null : result.fallbackUrl,
+      solution: result.success ? null : (
+        result.code === 63038 ? 
+        'Daily limit exceeded. Upgrade Twilio account or wait until tomorrow.' :
+        'Check Twilio configuration or use fallback URL.'
+      )
+    });
+  });
+});
+
+// Check Twilio WhatsApp status
+app.get('/api/debug/twilio-status', async (req, res) => {
+  try {
+    console.log('🔍 Checking Twilio WhatsApp status...');
+    
+    // Test account connection
+    const account = await twilioClient.api.accounts(process.env.TWILIO_SID).fetch();
+    
+    res.json({
+      success: true,
+      account: {
+        status: account.status,
+        name: account.friendlyName,
+        type: account.type
+      },
+      config: {
+        sidConfigured: !!process.env.TWILIO_SID,
+        tokenConfigured: !!process.env.TWILIO_TOKEN,
+        sandboxNumber: 'whatsapp:+14155238886'
+      },
+      dailyLimit: account.type === 'Trial' ? 50 : 'Unlimited',
+      message: 'To check exact usage, test send a message or check Twilio Console'
+    });
+    
+  } catch (error) {
+    console.error('Twilio status check error:', error);
+    
+    let solutions = [];
+    if (error.code === 20003) {
+      solutions = ['Check TWILIO_SID and TWILIO_TOKEN in .env file'];
+    } else if (error.code === 63038) {
+      solutions = ['Daily message limit exceeded - upgrade account or wait'];
+    } else {
+      solutions = ['Check Twilio console for account issues'];
+    }
+    
+    res.json({
+      success: false,
+      error: error.message,
+      code: error.code,
+      solutions: solutions
+    });
+  }
+});
+
+// Simple limit check endpoint
+app.get('/api/check-limit', async (req, res) => {
+  try {
+    // Test by sending a message to check if limit exceeded
+    const testResult = await sendWhatsAppNotification('9699588803', '🧪 Limit test - ignore this message');
+    
+    res.json({
+      success: true,
+      limitExceeded: !testResult.success,
+      error: testResult.success ? null : testResult.error,
+      code: testResult.code,
+      message: testResult.success ? 'Limit OK - messages can be sent' : 'Limit exceeded or other error'
+    });
+  } catch (error) {
+    res.json({
+      success: false,
+      error: error.message,
+      limitExceeded: error.code === 63038
+    });
+  }
+});
+
+// Check database status
+app.get('/api/debug/database-status', (req, res) => {
+  console.log('🔍 Checking database status...');
+  
+  // Check students with phone numbers
+  db.all('SELECT student_id, name, email, phone FROM students', [], (err, students) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error', details: err.message });
+    }
+    
+    // Check latest session
+    db.get('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 1', [], (err2, session) => {
+      if (err2) {
+        return res.status(500).json({ error: 'Session query error', details: err2.message });
+      }
+      
+      // Check student subjects
+      db.all('SELECT * FROM student_subjects WHERE faculty_id = "faculty001"', [], (err3, subjects) => {
+        if (err3) {
+          return res.status(500).json({ error: 'Subjects query error', details: err3.message });
+        }
+        
+        res.json({
+          success: true,
+          students: students.map(s => ({
+            id: s.student_id,
+            name: s.name,
+            email: s.email,
+            phone: s.phone || 'NO PHONE'
+          })),
+          latestSession: session ? {
+            id: session.session_id,
+            subject: session.subject,
+            faculty: session.faculty_id,
+            created: session.created_at,
+            ended: session.ended_at
+          } : null,
+          enrolledSubjects: subjects.length,
+          twilioConfigured: !!(process.env.TWILIO_SID && process.env.TWILIO_TOKEN)
+        });
+      });
     });
   });
 });
 
 // Leave Management APIs
 
-// Submit leave request (Student) with AI Analysis
-app.post('/api/student/leave-request', authenticateToken, async (req, res) => {
+// Submit leave request (Student)
+app.post('/api/student/leave-request', authenticateToken, (req, res) => {
   if (req.user.type !== 'student') {
     return res.status(403).json({ error: 'Student access required' });
   }
@@ -2611,76 +2896,23 @@ app.post('/api/student/leave-request', authenticateToken, async (req, res) => {
     return res.status(400).json({ error: 'All fields are required' });
   }
 
-  try {
-    // Get student's leave history for AI analysis
-    const studentHistory = await new Promise((resolve, reject) => {
-      db.all(
-        'SELECT * FROM leave_requests WHERE student_id = ? ORDER BY created_at DESC',
-        [studentId],
-        (err, rows) => {
-          if (err) reject(err);
-          else resolve(rows || []);
-        }
-      );
-    });
-
-    // Prepare request data for AI analysis
-    const requestData = {
-      studentId,
-      facultyId,
-      subject,
-      leaveDate,
-      reasonCategory,
-      reasonText
-    };
-
-    // Run AI analysis
-    const aiAnalysis = await aiAnalyzer.analyzeLeaveRequest(requestData, studentHistory);
-    
-    console.log(`🤖 AI Analysis for ${studentId}: Score ${aiAnalysis.credibilityScore}, Risk ${aiAnalysis.riskLevel}`);
-
-    // Insert leave request with AI analysis
-    db.run(
-      'INSERT INTO leave_requests (student_id, faculty_id, subject, leave_date, reason_category, reason_text, ai_score, ai_recommendation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [studentId, facultyId, subject, leaveDate, reasonCategory, reasonText, aiAnalysis.credibilityScore, JSON.stringify(aiAnalysis)],
-      function(err) {
-        if (err) {
-          console.error('Leave request error:', err);
-          return res.status(500).json({ error: 'Failed to submit leave request' });
-        }
-
-        res.json({
-          success: true,
-          message: 'Leave request submitted successfully',
-          requestId: this.lastID,
-          aiAnalysis: {
-            credibilityScore: aiAnalysis.credibilityScore,
-            riskLevel: aiAnalysis.riskLevel,
-            flags: aiAnalysis.flags.filter(f => f.type === 'info')
-          }
-        });
+  // Insert leave request
+  db.run(
+    'INSERT INTO leave_requests (student_id, faculty_id, subject, leave_date, reason_category, reason_text) VALUES (?, ?, ?, ?, ?, ?)',
+    [studentId, facultyId, subject, leaveDate, reasonCategory, reasonText],
+    function(err) {
+      if (err) {
+        console.error('Leave request error:', err);
+        return res.status(500).json({ error: 'Failed to submit leave request' });
       }
-    );
-  } catch (error) {
-    console.error('AI analysis error:', error);
-    // Fallback: submit without AI analysis
-    db.run(
-      'INSERT INTO leave_requests (student_id, faculty_id, subject, leave_date, reason_category, reason_text) VALUES (?, ?, ?, ?, ?, ?)',
-      [studentId, facultyId, subject, leaveDate, reasonCategory, reasonText],
-      function(err) {
-        if (err) {
-          console.error('Leave request error:', err);
-          return res.status(500).json({ error: 'Failed to submit leave request' });
-        }
 
-        res.json({
-          success: true,
-          message: 'Leave request submitted successfully (AI analysis unavailable)',
-          requestId: this.lastID
-        });
-      }
-    );
-  }
+      res.json({
+        success: true,
+        message: 'Leave request submitted successfully',
+        requestId: this.lastID
+      });
+    }
+  );
 });
 
 // Get leave requests for faculty
@@ -2773,6 +3005,335 @@ app.get('/api/student/leave-requests', authenticateToken, (req, res) => {
   });
 });
 
+// Get real attendance data for faculty dashboard
+app.get('/api/faculty/attendance-data', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  const { sessionId } = req.query;
+
+  if (sessionId) {
+    // Get specific session data
+    const query = `
+      SELECT 
+        a.student_id,
+        s.name,
+        a.status,
+        a.marked_at,
+        a.location
+      FROM attendance a
+      JOIN students s ON a.student_id = s.student_id
+      WHERE a.session_id = ?
+      ORDER BY a.marked_at DESC
+    `;
+    
+    db.all(query, [sessionId], (err, attendance) => {
+      if (err) {
+        return res.status(500).json({ error: 'Database error' });
+      }
+      
+      res.json({ success: true, attendance: attendance || [] });
+    });
+  } else {
+    // Get all students for current faculty
+    const query = `
+      SELECT DISTINCT
+        s.student_id,
+        s.name,
+        'absent' as status,
+        NULL as marked_at,
+        NULL as location
+      FROM students s
+      JOIN student_subjects ss ON s.student_id = ss.student_id
+      WHERE ss.faculty_id = ?
+      ORDER BY s.name
+    `;
+    
+    db.all(query, [facultyId], (err, students) => {
+      if (err) {
+        return res.status(500).json({ error: 'Database error' });
+      }
+      
+      res.json({ success: true, students: students || [] });
+    });
+  }
+});
+
+// Get analytics data for faculty
+app.get('/api/faculty/analytics', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  
+  // Get attendance summary for last 30 days
+  const summaryQuery = `
+    SELECT 
+      COUNT(CASE WHEN a.status = 'present' THEN 1 END) as total_present,
+      COUNT(CASE WHEN a.status = 'late' THEN 1 END) as total_late,
+      COUNT(CASE WHEN a.status = 'absent' THEN 1 END) as total_absent,
+      COUNT(*) as total_records
+    FROM attendance a
+    JOIN sessions s ON a.session_id = s.session_id
+    WHERE s.faculty_id = ? AND s.created_at >= datetime('now', '-30 days')
+  `;
+  
+  // Get recent sessions
+  const sessionsQuery = `
+    SELECT 
+      s.session_id,
+      s.subject,
+      s.classroom,
+      s.created_at,
+      COUNT(a.student_id) as total_students,
+      COUNT(CASE WHEN a.status = 'present' THEN 1 END) as present_count,
+      COUNT(CASE WHEN a.status = 'late' THEN 1 END) as late_count,
+      COUNT(CASE WHEN a.status = 'absent' THEN 1 END) as absent_count
+    FROM sessions s
+    LEFT JOIN attendance a ON s.session_id = a.session_id
+    WHERE s.faculty_id = ?
+    GROUP BY s.session_id
+    ORDER BY s.created_at DESC
+    LIMIT 10
+  `;
+  
+  db.get(summaryQuery, [facultyId], (err, summary) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error' });
+    }
+    
+    db.all(sessionsQuery, [facultyId], (err2, sessions) => {
+      if (err2) {
+        return res.status(500).json({ error: 'Database error' });
+      }
+      
+      res.json({
+        success: true,
+        summary: summary || { total_present: 0, total_late: 0, total_absent: 0, total_records: 0 },
+        recentSessions: sessions || []
+      });
+    });
+  });
+});
+
+// Get active session for faculty
+app.get('/api/faculty/active-session', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  
+  const query = `
+    SELECT session_id, subject, classroom, created_at, expires_at
+    FROM sessions 
+    WHERE faculty_id = ? AND expires_at > datetime('now')
+    ORDER BY created_at DESC 
+    LIMIT 1
+  `;
+  
+  db.get(query, [facultyId], (err, session) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error' });
+    }
+    
+    res.json({ success: true, session: session || null });
+  });
+});
+
+// Get latest session data (for analytics after session ends)
+app.get('/api/faculty/latest-session', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  
+  const query = `
+    SELECT 
+      s.session_id,
+      s.subject,
+      s.classroom,
+      s.created_at,
+      s.expires_at,
+      COUNT(a.student_id) as total_students,
+      COUNT(CASE WHEN a.status = 'present' THEN 1 END) as present_count,
+      COUNT(CASE WHEN a.status = 'late' THEN 1 END) as late_count,
+      COUNT(CASE WHEN a.status = 'absent' THEN 1 END) as absent_count
+    FROM sessions s
+    LEFT JOIN attendance a ON s.session_id = a.session_id
+    WHERE s.faculty_id = ?
+    GROUP BY s.session_id
+    ORDER BY s.created_at DESC
+    LIMIT 1
+  `;
+  
+  db.get(query, [facultyId], (err, session) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error' });
+    }
+    
+    res.json({ success: true, session: session || null });
+  });
+});
+
+// Get activity feed for faculty dashboard
+app.get('/api/faculty/activity-feed', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  
+  const query = `
+    SELECT 
+      a.student_id,
+      s.name as student_name,
+      a.status,
+      a.marked_at,
+      a.location,
+      sess.subject,
+      sess.classroom,
+      sess.session_id
+    FROM attendance a
+    JOIN students s ON a.student_id = s.student_id
+    JOIN sessions sess ON a.session_id = sess.session_id
+    WHERE sess.faculty_id = ? AND a.marked_at >= date('now', '-7 days')
+    ORDER BY a.marked_at DESC
+    LIMIT 50
+  `;
+  
+  db.all(query, [facultyId], (err, activities) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error' });
+    }
+    
+    res.json({ success: true, activities: activities || [] });
+  });
+});
+
+// Clear analytics data
+app.delete('/api/faculty/clear-analytics', authenticateToken, requireFaculty, (req, res) => {
+  const facultyId = req.user.userId;
+  
+  // Delete attendance records for faculty's sessions
+  const deleteAttendance = `
+    DELETE FROM attendance 
+    WHERE session_id IN (
+      SELECT session_id FROM sessions WHERE faculty_id = ?
+    )
+  `;
+  
+  // Delete sessions for faculty
+  const deleteSessions = `DELETE FROM sessions WHERE faculty_id = ?`;
+  
+  db.run(deleteAttendance, [facultyId], function(err1) {
+    if (err1) {
+      return res.status(500).json({ error: 'Failed to clear attendance data' });
+    }
+    
+    const attendanceDeleted = this.changes;
+    
+    db.run(deleteSessions, [facultyId], function(err2) {
+      if (err2) {
+        return res.status(500).json({ error: 'Failed to clear session data' });
+      }
+      
+      const sessionsDeleted = this.changes;
+      
+      res.json({ 
+        success: true, 
+        message: 'Analytics data cleared successfully',
+        deleted: {
+          attendance: attendanceDeleted,
+          sessions: sessionsDeleted
+        }
+      });
+    });
+  });
+});
+
+// Clear all analytics data (for testing)
+app.delete('/api/clear-all-analytics', (req, res) => {
+  // Delete all attendance records
+  db.run('DELETE FROM attendance', function(err1) {
+    if (err1) {
+      return res.status(500).json({ error: 'Failed to clear attendance data' });
+    }
+    
+    const attendanceDeleted = this.changes;
+    
+    // Delete all sessions
+    db.run('DELETE FROM sessions', function(err2) {
+      if (err2) {
+        return res.status(500).json({ error: 'Failed to clear session data' });
+      }
+      
+      const sessionsDeleted = this.changes;
+      
+      res.json({ 
+        success: true, 
+        message: 'All analytics data cleared successfully',
+        deleted: {
+          attendance: attendanceDeleted,
+          sessions: sessionsDeleted
+        }
+      });
+    });
+  });
+});
+
+// Start new session
+app.post('/api/faculty/start-session', authenticateToken, requireFaculty, (req, res) => {
+  const { subject, classroom, enableLocation } = req.body;
+  const facultyId = req.user.userId;
+  
+  if (!subject || !classroom) {
+    return res.status(400).json({ error: 'Subject and classroom required' });
+  }
+  
+  const sessionId = 'SESS-' + Date.now().toString(36).toUpperCase();
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+  
+  db.run(
+    'INSERT INTO sessions (session_id, faculty_id, subject, classroom, expires_at, location_required) VALUES (?, ?, ?, ?, ?, ?)',
+    [sessionId, facultyId, subject, classroom, expiresAt.toISOString(), enableLocation ? 1 : 0],
+    function(err) {
+      if (err) {
+        return res.status(500).json({ error: 'Failed to create session' });
+      }
+      
+      res.json({ success: true, sessionId, expiresAt: expiresAt.toISOString() });
+    }
+  );
+});
+
+// End session
+app.post('/api/faculty/end-session', authenticateToken, requireFaculty, (req, res) => {
+  const { sessionId } = req.body;
+  const facultyId = req.user.userId;
+  
+  // First, mark all enrolled students as absent who didn't attend
+  const markAbsentQuery = `
+    INSERT OR IGNORE INTO attendance (session_id, student_id, status, marked_at)
+    SELECT ?, ss.student_id, 'absent', datetime('now')
+    FROM student_subjects ss
+    WHERE ss.faculty_id = ?
+    AND ss.student_id NOT IN (
+      SELECT student_id FROM attendance WHERE session_id = ?
+    )
+  `;
+  
+  db.run(markAbsentQuery, [sessionId, facultyId, sessionId], function(absentErr) {
+    if (absentErr) {
+      console.error('Error marking absent students:', absentErr);
+    } else {
+      console.log(`📊 Marked ${this.changes} students as absent for session ${sessionId}`);
+    }
+    
+    // Then end the session
+    db.run(
+      'UPDATE sessions SET expires_at = datetime(\'now\') WHERE session_id = ? AND faculty_id = ?',
+      [sessionId, facultyId],
+      function(err) {
+        if (err) {
+          return res.status(500).json({ error: 'Failed to end session' });
+        }
+        
+        res.json({ 
+          success: true, 
+          message: 'Session ended', 
+          absentMarked: absentErr ? 0 : this.changes,
+          sessionId: sessionId
+        });
+      }
+    );
+  });
+});
+
 // Start server
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, '0.0.0.0', () => {
@@ -2806,57 +3367,55 @@ server.listen(PORT, '0.0.0.0', () => {
   
   console.log('\n🔑 Test Credentials:');
   console.log('Faculty: faculty@test.com / password123');
-  console.log('Students: alice@test.com / student123\n');
+  console.log('Students: alice@test.com / student123');
+  console.log('\n📨 WhatsApp Test Endpoints:');
+  console.log('- GET /api/debug/database-status - Check database');
+  console.log('- GET /api/debug/twilio-status - Check Twilio account');
+  console.log('- GET /api/check-limit - Quick limit check');
+  console.log('- GET /api/test-krishnaraj - Test WhatsApp to Krishnaraj');
+  console.log('- GET /api/manual-check-absences - Trigger absence check');
+  console.log('- POST /api/test-whatsapp - Test any phone number\n');
   
   // Create default users after server starts
   setTimeout(() => {
     createDefaultUsers();
     
-    // Add phone numbers to students
-    setTimeout(() => {
-      const studentPhones = [
-        ['alice@test.com', '9876543210'],
-        ['smith@test.com', '9876543211'], 
-        ['krishnaraj@test.com', '9699588803'], // Your actual number
-        ['pratik@test.com', '9876543213'],
-        ['bob@test.com', '9876543214'],
-        ['carol@test.com', '9876543215'],
-        ['david@test.com', '9876543216'],
-        ['eva@test.com', '9876543217']
-      ];
+    // Add phone numbers to students immediately
+    const studentPhones = [
+      ['alice@test.com', '9876543210'],
+      ['smith@test.com', '9876543211'], 
+      ['krishnaraj@test.com', '9699588803'], // Your actual number
+      ['pratik@test.com', '9876543213'],
+      ['bob@test.com', '9876543214'],
+      ['carol@test.com', '9876543215'],
+      ['david@test.com', '9876543216'],
+      ['eva@test.com', '9876543217']
+    ];
 
-      // Add phone column if not exists
-      db.run(`ALTER TABLE students ADD COLUMN phone TEXT`, (err) => {
-        if (err && !err.message.includes('duplicate column')) {
-          console.log('Phone column already exists or error:', err.message);
+    // Update phone numbers for existing students
+    studentPhones.forEach(([email, phone]) => {
+      db.run(`UPDATE students SET phone = ? WHERE email = ?`, [phone, email], (updateErr) => {
+        if (!updateErr) {
+          console.log(`📱 Phone ${phone} added for ${email}`);
         }
-        
-        // Update phone numbers
-        studentPhones.forEach(([email, phone]) => {
-          db.run(`UPDATE students SET phone = ? WHERE email = ?`, [phone, email], (updateErr) => {
-            if (!updateErr) {
-              console.log(`📱 Phone ${phone} added for ${email}`);
-            }
-          });
-        });
       });
-      
-      console.log('📱 WhatsApp notifications enabled for consecutive absences!');
-      
-      // Force enroll Krishnaraj in ALL subjects
-      const allSubjects = ['Computer Science 101', 'Mathematics 201', 'Physics 301', 'Chemistry 101', 'Biology 201'];
-      allSubjects.forEach(subject => {
-        db.run(
-          'INSERT OR IGNORE INTO student_subjects (student_id, subject, faculty_id) VALUES (?, ?, ?)',
-          ['STU003', subject, 'faculty001'],
-          function(err) {
-            if (!err && this.changes > 0) {
-              console.log(`📚 Krishnaraj enrolled in ${subject}`);
-            }
+    });
+    
+    console.log('📱 WhatsApp notifications enabled!');
+    
+    // Force enroll Krishnaraj in ALL subjects
+    const allSubjects = ['Computer Science 101', 'Mathematics 201', 'Physics 301', 'Chemistry 101', 'Biology 201'];
+    allSubjects.forEach(subject => {
+      db.run(
+        'INSERT OR IGNORE INTO student_subjects (student_id, subject, faculty_id) VALUES (?, ?, ?)',
+        ['STU003', subject, 'faculty001'],
+        function(err) {
+          if (!err && this.changes > 0) {
+            console.log(`📚 Krishnaraj enrolled in ${subject}`);
           }
-        );
-      });
-    }, 2000);
+        }
+      );
+    });
   }, 1000);
   
 

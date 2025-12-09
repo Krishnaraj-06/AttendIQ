@@ -1,1 +1,0 @@
-// QR Fix - Placeholder file

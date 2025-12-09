@@ -1730,7 +1730,7 @@
       }, 500);
     });
 
-    // Tab switching functionality
+    // Tab switching functionality with immediate data refresh
     function switchTab(tabName) {
       // Hide all tabs
       document.querySelectorAll('.tab-content').forEach(tab => {
@@ -1746,7 +1746,11 @@
       document.getElementById(tabName + 'Tab').classList.add('active');
       event.target.classList.add('active');
 
-      // Load data for the selected tab
+      // Load data for the selected tab with immediate refresh
+      if (tabName === 'dashboard') {
+        loadDashboardData();
+        loadHeroStats();
+      }
       if (tabName === 'profile') loadProfileData();
       if (tabName === 'courses') loadCoursesData();
       if (tabName === 'history') loadHistoryData();
@@ -1755,135 +1759,194 @@
 
     // Load dashboard data
     function loadDashboardData() {
+      console.log('📊 Loading dashboard data...');
       loadRecentAttendance();
       loadHeroStats();
     }
 
-    // Load recent attendance for dashboard
+    // Load recent attendance - FIXED
     function loadRecentAttendance() {
+      const token = localStorage.getItem('authToken');
+      const list = document.getElementById('recentAttendanceList');
+      
+      if (!token) {
+        list.innerHTML = '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Please login to view attendance</div>';
+        return;
+      }
+      
+      list.innerHTML = '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Loading...</div>';
+      
       fetch('/api/student/attendance-history', {
         headers: {
-          'Authorization': `Bearer ${localStorage.getItem('authToken')}`
+          'Authorization': `Bearer ${token}`
         }
       })
-      .then(response => response.json())
+      .then(response => {
+        if (!response.ok) throw new Error('API failed');
+        return response.json();
+      })
       .then(data => {
-        if (data.success) {
-          const list = document.getElementById('recentAttendanceList');
-          list.innerHTML = '';
-
-          if (data.history.length === 0) {
-            list.innerHTML = '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">No recent attendance records. Start scanning QR codes!</div>';
-            return;
-          }
-
-          // Show only recent 5 records
+        console.log('Recent attendance data:', data);
+        list.innerHTML = '';
+        
+        if (data.success && data.history && data.history.length > 0) {
           const recentRecords = data.history.slice(0, 5);
-
+          
           recentRecords.forEach(record => {
             const item = document.createElement('div');
             item.className = 'attendance-item';
-
+            
             const statusClass = record.status === 'present' ? 'status-present' :
                                record.status === 'late' ? 'status-late' : 'status-absent';
-
+            
             item.innerHTML = `
               <div class="item-header">
-                <span class="subject-name">${record.subject}</span>
-                <span class="status-badge ${statusClass}">${record.status}</span>
+                <span class="subject-name">${record.subject || 'Unknown Subject'}</span>
+                <span class="status-badge ${statusClass}">${record.status || 'unknown'}</span>
               </div>
               <div class="item-meta">
                 <span>${new Date(record.timestamp).toLocaleDateString()}</span>
-                <span>${record.faculty_name}</span>
+                <span>${record.faculty_name || 'Faculty'}</span>
               </div>
             `;
             list.appendChild(item);
           });
+        } else {
+          list.innerHTML = '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">No attendance records yet. Start scanning QR codes!</div>';
         }
       })
       .catch(error => {
-        console.error('Error loading recent attendance:', error);
-        document.getElementById('recentAttendanceList').innerHTML =
-          '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Error loading attendance data</div>';
+        console.error('Recent attendance error:', error);
+        list.innerHTML = '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Unable to load attendance data</div>';
       });
     }
 
-    // Load hero stats
+    // Load hero stats - FIXED
     function loadHeroStats() {
+      const token = localStorage.getItem('authToken');
+      if (!token) {
+        document.getElementById('totalClasses').textContent = '0';
+        document.getElementById('presentCount').textContent = '0';
+        document.getElementById('myRate').textContent = '0%';
+        document.getElementById('streakCount').textContent = '0';
+        return;
+      }
+      
       fetch('/api/student/attendance-history', {
         headers: {
-          'Authorization': `Bearer ${localStorage.getItem('authToken')}`
+          'Authorization': `Bearer ${token}`
         }
       })
-      .then(response => response.json())
+      .then(response => {
+        if (!response.ok) throw new Error('API failed');
+        return response.json();
+      })
       .then(data => {
-        if (data.success) {
-          document.getElementById('totalClasses').textContent = data.stats.totalSessions;
-          document.getElementById('presentCount').textContent = data.stats.presentCount;
-          document.getElementById('myRate').textContent = data.stats.attendanceRate + '%';
-          document.getElementById('streakCount').textContent = data.stats.currentStreak;
+        console.log('Hero stats data:', data);
+        if (data.success && data.stats) {
+          document.getElementById('totalClasses').textContent = data.stats.totalSessions || '0';
+          document.getElementById('presentCount').textContent = data.stats.presentCount || '0';
+          document.getElementById('myRate').textContent = (data.stats.attendanceRate || 0) + '%';
+          document.getElementById('streakCount').textContent = data.stats.currentStreak || '0';
+        } else {
+          document.getElementById('totalClasses').textContent = '0';
+          document.getElementById('presentCount').textContent = '0';
+          document.getElementById('myRate').textContent = '0%';
+          document.getElementById('streakCount').textContent = '0';
         }
       })
-      .catch(error => console.error('Error loading hero stats:', error));
+      .catch(error => {
+        console.error('Hero stats error:', error);
+        document.getElementById('totalClasses').textContent = '0';
+        document.getElementById('presentCount').textContent = '0';
+        document.getElementById('myRate').textContent = '0%';
+        document.getElementById('streakCount').textContent = '0';
+      });
+    }
+    
+    // Animate number changes
+    function animateNumber(elementId, targetValue, suffix = '') {
+      const element = document.getElementById(elementId);
+      const currentValue = parseInt(element.textContent) || 0;
+      const increment = targetValue > currentValue ? 1 : -1;
+      let current = currentValue;
+      
+      const timer = setInterval(() => {
+        current += increment;
+        element.textContent = current + suffix;
+        
+        if (current === targetValue) {
+          clearInterval(timer);
+        }
+      }, 50);
     }
 
-    // Load profile data
+    // Load profile data - FIXED
     function loadProfileData() {
-      // Check if user is logged in
       const token = localStorage.getItem('authToken');
+      const userData = localStorage.getItem('userData');
+      
+      // Use cached data immediately
+      if (userData) {
+        try {
+          const user = JSON.parse(userData);
+          document.getElementById('profileName').textContent = user.name || 'Student';
+          document.getElementById('profileEmail').textContent = user.email || 'No email';
+          document.getElementById('profileStudentId').textContent = user.id || 'No ID';
+          document.getElementById('detailStudentId').textContent = user.id || 'No ID';
+          document.getElementById('detailEmail').textContent = user.email || 'No email';
+          document.getElementById('detailJoinedDate').textContent = 'Recently';
+          document.getElementById('detailStreak').textContent = '0';
+        } catch (e) {
+          console.log('Cached data error:', e);
+        }
+      }
+      
       if (!token) {
         showProfileError('Please log in to view your profile');
         return;
       }
 
+      // Load fresh profile data
       fetch('/api/student/profile', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('authToken')}`
-        }
+        headers: { 'Authorization': `Bearer ${token}` }
       })
       .then(response => {
-        if (!response.ok) {
-          if (response.status === 401) {
-            showProfileError('Session expired. Please log in again.');
-            return;
-          }
-          throw new Error(`HTTP ${response.status}`);
-        }
+        if (!response.ok) throw new Error('Profile API failed');
         return response.json();
       })
       .then(data => {
-        if (data.success) {
+        console.log('Profile data:', data);
+        if (data.success && data.profile) {
           const profile = data.profile;
-          document.getElementById('profileName').textContent = profile.name || 'Unknown Student';
+          document.getElementById('profileName').textContent = profile.name || 'Student';
           document.getElementById('profileEmail').textContent = profile.email || 'No email';
           document.getElementById('profileStudentId').textContent = profile.studentId || 'No ID';
           document.getElementById('detailStudentId').textContent = profile.studentId || 'No ID';
           document.getElementById('detailEmail').textContent = profile.email || 'No email';
           document.getElementById('detailJoinedDate').textContent = profile.joinedDate ?
-            new Date(profile.joinedDate).toLocaleDateString() : 'Unknown';
-        } else {
-          showProfileError(data.error || 'Failed to load profile');
+            new Date(profile.joinedDate).toLocaleDateString() : 'Recently';
         }
       })
       .catch(error => {
-        console.error('Error loading profile:', error);
-        showProfileError('Unable to load profile. Please check your connection.');
+        console.error('Profile error:', error);
       });
-
-      // Load streak from history
+      
+      // Load streak separately
       fetch('/api/student/attendance-history', {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('authToken')}`
-        }
+        headers: { 'Authorization': `Bearer ${token}` }
       })
-      .then(response => response.json())
+      .then(response => {
+        if (!response.ok) throw new Error('History API failed');
+        return response.json();
+      })
       .then(data => {
-        if (data.success) {
-          document.getElementById('detailStreak').textContent = data.stats.currentStreak || 0;
+        if (data.success && data.stats) {
+          document.getElementById('detailStreak').textContent = data.stats.currentStreak || '0';
         }
       })
       .catch(error => {
-        console.error('Error loading streak:', error);
+        console.error('Streak error:', error);
         document.getElementById('detailStreak').textContent = '0';
       });
     }
@@ -1947,38 +2010,64 @@
       });
     }
 
-    // Load history data
+    // Load history data - FIXED
     function loadHistoryData() {
+      const token = localStorage.getItem('authToken');
+      if (!token) {
+        document.getElementById('attendanceHistoryList').innerHTML =
+          '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Please login to view history</div>';
+        return;
+      }
+      
+      // Show loading
+      document.getElementById('attendanceHistoryList').innerHTML =
+        '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Loading history...</div>';
+      
       fetch('/api/student/attendance-history', {
         headers: {
-          'Authorization': `Bearer ${localStorage.getItem('authToken')}`
+          'Authorization': `Bearer ${token}`
         }
       })
-      .then(response => response.json())
+      .then(response => {
+        if (!response.ok) throw new Error('History API failed');
+        return response.json();
+      })
       .then(data => {
+        console.log('History data:', data);
         if (data.success) {
           // Update stats
-          document.getElementById('historyTotalSessions').textContent = data.stats.totalSessions;
-          document.getElementById('historyPresentCount').textContent = data.stats.presentCount;
-          document.getElementById('historyLateCount').textContent = data.stats.lateCount;
-          document.getElementById('historyAttendanceRate').textContent = data.stats.attendanceRate + '%';
+          document.getElementById('historyTotalSessions').textContent = data.stats.totalSessions || '0';
+          document.getElementById('historyPresentCount').textContent = data.stats.presentCount || '0';
+          document.getElementById('historyLateCount').textContent = data.stats.lateCount || '0';
+          document.getElementById('historyAttendanceRate').textContent = (data.stats.attendanceRate || 0) + '%';
 
           // Populate subject filter
           const subjectFilter = document.getElementById('subjectFilter');
-          const subjects = [...new Set(data.history.map(h => h.subject))];
-          subjectFilter.innerHTML = '<option value="">All Subjects</option>';
-          subjects.forEach(subject => {
-            subjectFilter.innerHTML += `<option value="${subject}">${subject}</option>`;
-          });
-
-          // Display history
-          displayHistory(data.history);
+          if (data.history && data.history.length > 0) {
+            const subjects = [...new Set(data.history.map(h => h.subject))];
+            subjectFilter.innerHTML = '<option value="">All Subjects</option>';
+            subjects.forEach(subject => {
+              subjectFilter.innerHTML += `<option value="${subject}">${subject}</option>`;
+            });
+            displayHistory(data.history);
+          } else {
+            subjectFilter.innerHTML = '<option value="">No Subjects</option>';
+            document.getElementById('attendanceHistoryList').innerHTML =
+              '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">No attendance history found. Start scanning QR codes!</div>';
+          }
+        } else {
+          throw new Error('API returned error');
         }
       })
       .catch(error => {
-        console.error('Error loading history:', error);
+        console.error('History error:', error);
         document.getElementById('attendanceHistoryList').innerHTML =
-          '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Error loading attendance history</div>';
+          '<div style="text-align: center; color: var(--gray-text); padding: 2rem;">Unable to load attendance history</div>';
+        // Reset stats
+        document.getElementById('historyTotalSessions').textContent = '0';
+        document.getElementById('historyPresentCount').textContent = '0';
+        document.getElementById('historyLateCount').textContent = '0';
+        document.getElementById('historyAttendanceRate').textContent = '0%';
       });
     }
 
@@ -2058,9 +2147,17 @@
     // Join student dashboard room on connection
     socket.on('connect', () => {
       console.log('Connected to server, joining student dashboard...');
-      socket.emit('join_student_dashboard', {
-        authToken: localStorage.getItem('authToken')
-      });
+      const token = localStorage.getItem('authToken');
+      if (token) {
+        socket.emit('join_student_dashboard', {
+          authToken: token
+        });
+        
+        // Refresh data on reconnection
+        setTimeout(() => {
+          loadDashboardData();
+        }, 1000);
+      }
     });
 
     // Handle room join confirmation
@@ -2091,11 +2188,17 @@
       // Show success notification
       showNotification(`✅ ${data.message}`, 'success', 3000);
 
-      // Refresh data when new attendance is marked
-      loadDashboardData();
-      if (document.getElementById('historyTab').classList.contains('active')) {
-        loadHistoryData();
-      }
+      // IMMEDIATE data refresh - no delay
+      setTimeout(() => {
+        loadDashboardData();
+        loadHeroStats();
+        if (document.getElementById('historyTab').classList.contains('active')) {
+          loadHistoryData();
+        }
+        if (document.getElementById('profileTab').classList.contains('active')) {
+          loadProfileData();
+        }
+      }, 500); // Small delay to ensure server has processed
 
       // Add to recent activity if on dashboard tab
       if (document.getElementById('dashboardTab').classList.contains('active')) {
@@ -2225,6 +2328,7 @@
     function loadMyAttendance() {
       // Legacy function - now handled by loadDashboardData
       loadDashboardData();
+      loadHeroStats(); // Also refresh hero stats
     }
 
     function scrollToAttendance() {
@@ -2617,9 +2721,36 @@
     };
 
     document.addEventListener('DOMContentLoaded', function() {
-      loadMyAttendance();
+      console.log('🚀 Student Dashboard Loading...');
+      console.log('Auth Token:', localStorage.getItem('authToken') ? 'Present' : 'Missing');
+      console.log('User Data:', localStorage.getItem('userData') ? 'Present' : 'Missing');
+      
+      // Load dashboard data immediately
+      loadDashboardData();
       checkBrowserCompatibility();
-      checkFaceStatus(); // Check face status on page load
+      checkFaceStatus();
+      
+      // Check if returning from attendance marking
+      const lastUpdate = localStorage.getItem('lastAttendanceUpdate');
+      if (lastUpdate) {
+        const timeDiff = Date.now() - parseInt(lastUpdate);
+        if (timeDiff < 60000) { // Within last minute
+          console.log('Recent attendance detected, forcing refresh...');
+          setTimeout(() => {
+            loadDashboardData();
+            loadHeroStats();
+          }, 1000);
+          localStorage.removeItem('lastAttendanceUpdate');
+        }
+      }
+      
+      // Auto-refresh data every 30 seconds to keep it fresh
+      setInterval(() => {
+        if (document.getElementById('dashboardTab').classList.contains('active')) {
+          console.log('Auto-refreshing dashboard data...');
+          loadDashboardData();
+        }
+      }, 30000);
     });
   </script>
 </body>
