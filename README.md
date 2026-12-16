@@ -6,7 +6,13 @@ AttendIQ is a full-stack attendance platform built with Node.js, Express, Socket
 
 ---
 
-## 1. Key Features
+## 1. Problem Statement & Overview
+
+Traditional classroom attendance workflows suffer from manual roll-call overhead and proxy attendance when students share static QR codes or links remotely. AttendIQ solves this by requiring three concurrent verification signals at check-in: an active server-tracked QR session, Haversine GPS proximity inside the classroom geofence, and client-side facial descriptor matching—paired with real-time Socket.IO updates for faculty.
+
+---
+
+## 2. Key Features
 
 - **Role-Based JWT Authentication**: Separate faculty and student login flows backed by `bcrypt` password hashing and 30-day JWT tokens with refresh support.
 - **Dynamic QR Session Management**: Faculty generate expiring (10-minute) QR codes with optional GPS coordinates and configurable geofence radius (default 100 m).
@@ -218,15 +224,24 @@ Runs `tests/geo_ratelimit.test.js` and `tests/api.test.js` against an isolated i
 
 ---
 
-## 8. Deployment Readiness
+## 8. Engineering Decisions
 
+- **App Factory Pattern (`src/app.js`)**: Decoupled Express/Socket.IO creation from `server.listen()` and injected SQLite `dbPath` so `node --test` integration tests run against an isolated `:memory:` database without port collisions.
+- **Multi-Layer Proxy Prevention**: Server-side timestamp classification (`present` vs `late`), idempotent `(session_id, student_id)` uniqueness, Haversine geofence check (`src/utils/geo.js`), and per-student/session sliding-window rate limiting (`src/utils/rateLimiter.js`).
+- **Path-Safe Model Weights Proxy**: `/js/weights/:fileName` sanitizes paths via `path.basename` + regex validation before caching `face-api.js` weights locally.
+
+---
+
+## 9. Deployment Readiness & Demo Views
+
+- **UI Entrypoints**: `/login.html`, `/faculty-dashboard.html`, `/student-dashboard.html`, `/checkin.html`, `/face-registration.html`, `/student-leave-request.html`.
 - **Recommended Hosting**: Render (Node Web Service) or Railway (configured via `railway.json`).
 - **Database Persistence**: SQLite writes to `DB_PATH` on local disk; attach a persistent volume (e.g., `/data/attendiq.db`) on Render/Railway, or migrate `src/db/database.js` to PostgreSQL for multi-instance scaling.
 - **Required Production Env**: `NODE_ENV=production`, `JWT_SECRET`, `ALLOWED_ORIGINS`, `SEED_DEMO_USERS=false`.
 
 ---
 
-## 9. Limitations & Future Improvements
+## 10. Limitations & Future Improvements
 
 - `POST /api/student/compare-faces` currently acts as a server stub while actual descriptor distance verification runs client-side in `face-api.js`; moving descriptor matching server-side is a straightforward next step.
 - Active QR sessions are cached in an in-memory `Map`; moving active session lookup exclusively to SQLite or Redis will support horizontal scaling.
