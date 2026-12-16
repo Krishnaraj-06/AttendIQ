@@ -4502,17 +4502,18 @@
         // WhatsApp Notification Functions
         async function triggerAbsentNotifications(sessionId) {
             try {
-                // Call the existing backend endpoint that already has Twilio integration
+                // Call the authenticated backend endpoint for absence notifications
                 const response = await fetch(`${API_BASE}/api/manual-check-absences`, {
-                    method: 'GET'
+                    method: 'GET',
+                    headers: {
+                        'Authorization': `Bearer ${jwtToken}`
+                    }
                 });
 
                 if (response.ok) {
                     showNotification('WhatsApp notifications sent to absent students', 'success');
                 } else {
-                    // Fallback: try the test endpoint for Krishnaraj
-                    await fetch(`${API_BASE}/api/test-krishnaraj`);
-                    showNotification('WhatsApp notification sent (test mode)', 'info');
+                    showNotification('Could not trigger absence notifications', 'warning');
                 }
             } catch (error) {
                 console.error('WhatsApp notification error:', error);
@@ -5117,7 +5118,10 @@
                 showNotification('Clearing analytics data...', 'info');
 
                 const response = await fetch(`${API_BASE}/api/clear-all-analytics`, {
-                    method: 'DELETE'
+                    method: 'DELETE',
+                    headers: {
+                        'Authorization': `Bearer ${jwtToken}`
+                    }
                 });
 
                 if (!response.ok) {

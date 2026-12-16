@@ -1,10 +1,31 @@
+# Dependencies
 node_modules/
+
+# Environment & Secrets
 .env
-*.log
-uploads/*
-!uploads/.gitkeep
+.env.*
+!.env.example
+*.key
+*.cert
+*.pem
+
+# Databases
 attendiq.db
+*.db
 *.sqlite
 *.sqlite3
+
+# Runtime uploads (keep placeholder)
+uploads/*
+!uploads/.gitkeep
+
+# Local / IDE / OS artifacts
+.local/
+.replit
+.vite/
+.vscode/
+Downloads/
+*.log
+coverage/
 .DS_Store
 Thumbs.db
